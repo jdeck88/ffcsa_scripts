@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { findStatusChanges } = require('./status_change');
+const { findNewSignups, findStatusChanges } = require('./status_change');
 
 test('reports membership changes by plan number when customer emails change', t => {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'status-change-'));
@@ -34,4 +34,32 @@ test('reports membership changes by plan number when customer emails change', t 
 			{ plan: '105', customer: 'Member A', email: 'new@example.com' },
 		],
 	});
+});
+
+test('includes an in-progress signup once and prefers a plan already listed for the same email', () => {
+	const start = '2026-11-30';
+	const end = '2026-12-06';
+	const lead = {
+		email: 'returning@example.com',
+		firstName: 'Returning',
+		lastName: 'Member',
+		planLabel: 'The Forager',
+		status: 'in_progress',
+		submittedAt: new Date('2026-12-05T11:25:43Z'),
+	};
+	const leads = [
+		{ ...lead, email: 'next-week@example.com', submittedAt: new Date('2026-12-07T08:00:00Z') },
+		{ ...lead, email: 'sunday@example.com', submittedAt: new Date('2026-12-07T07:59:59Z') },
+		{ ...lead, email: 'member-with-plan@example.com' },
+		lead,
+		{ ...lead, email: 'Returning@Example.com', status: 'new', submittedAt: new Date('2026-12-03T13:00:00Z') },
+		{ ...lead, email: 'lost@example.com', status: 'lost' },
+		{ ...lead, email: 'prior-week@example.com', submittedAt: new Date('2026-11-30T07:59:59Z') },
+	];
+	const newPlans = [{ email: ' Member-with-plan@Example.com ', plan: '807' }];
+
+	assert.deepEqual(findNewSignups(leads, newPlans, { start, end }), [
+		{ email: 'sunday@example.com', customer: 'Returning Member', plan: 'The Forager', status: 'in progress' },
+		{ email: 'returning@example.com', customer: 'Returning Member', plan: 'The Forager', status: 'in progress' },
+	]);
 });

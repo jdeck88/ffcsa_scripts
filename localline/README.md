@@ -176,7 +176,7 @@ Scripts overview
 - `dairy_monitor.js`: flags members with `CSA Only` customer-account tags who ordered from the target dairy vendor (currently `radiant` / Vendor ID `3158`), emails a detailed body summary, and attaches a PDF report
 - `product_kpi.js`: product KPI export over a date range
 - `new_subscribers.js`: report of new subscribers
-- `status_change.js`: compares subscriber exports to find cancellations/new plans
+- `status_change.js`: compares subscriber exports by plan number and includes CSA Store signups submitted during the Pacific report week. It lists the Local Line plan when the same email appears in both sources. The report reads signups using the sibling `csa-store` checkout's database settings and installed dependencies. Set `CSA_STORE_ROOT` in `localline/.env` if that checkout is elsewhere.
 - `pricelist_checker.js`: checks price list consistency
 - `fulfillment_strategies.js`: exports active fulfillment strategies/dropsites with schedules
 - `download_subscriber_meta_report.sh`: downloads subscriber meta report used by subscriber scripts

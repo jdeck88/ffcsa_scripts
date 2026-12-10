@@ -1,5 +1,13 @@
 const fs = require('fs');
 const { isBecomeAMemberPriceList } = require('./subscription_price_lists');
+const { readSignupLeads } = require('./subscription_signups');
+
+const pacificDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles' });
+const signupStatuses = new Map([
+	['new', 'new'],
+	['in_progress', 'in progress'],
+	['won', 'won'],
+]);
 
 function parseCsvLine(line) {
 	const columns = [];
@@ -81,10 +89,26 @@ function findStatusChanges(oldFilePath, newFilePath) {
 	return { cancelledCustomers, newPlans };
 }
 
-function sendStatusChangeReport() {
-	require('dotenv').config();
-	const utilities = require('./utilities');
-	const priorWeek = utilities.getPreviousWeek(utilities.getToday());
+function findNewSignups(leads, newPlans, { start, end }) {
+	const reportedEmails = new Set(newPlans.map(plan => plan.email?.trim().toLowerCase()));
+	const signups = [];
+
+	// Leads are ordered newest first so repeat submissions use the latest eligible signup.
+	for (const lead of leads) {
+		const status = signupStatuses.get(lead.status);
+		const email = lead.email?.trim();
+		if (!status || !email || reportedEmails.has(email.toLowerCase())) continue;
+		const date = pacificDate.format(lead.submittedAt);
+		if (date < start || date > end) continue;
+
+		reportedEmails.add(email.toLowerCase());
+		signups.push({ email, customer: `${lead.firstName} ${lead.lastName}`, plan: lead.planLabel, status });
+	}
+
+	return signups;
+}
+
+async function buildStatusChangeReport(priorWeek) {
 	const { cancelledCustomers, newPlans } = findStatusChanges(
 		`data/subscribers_${priorWeek.sundaystart}.csv`,
 		`data/subscribers_${priorWeek.end}.csv`
@@ -92,27 +116,49 @@ function sendStatusChangeReport() {
 
 	const subject = `FFCSA Reports: New and Cancelled Plans ${priorWeek.start} to ${priorWeek.end}`;
 
-	const cancelledCustomersText = cancelledCustomers.map(customer => `Email: ${customer.email}, Plan: ${customer.plan}, Customer: ${customer.customer}`).join('\n');
-	const newPlansText = newPlans.map(plan => `Email: ${plan.email}, Plan: ${plan.plan}, Customer: ${plan.customer}`).join('\n');
+	const cancelledRows = cancelledCustomers.map(customer => `Email: ${customer.email}, Plan: ${customer.plan}, Customer: ${customer.customer}`);
+	const newRows = newPlans.map(plan => `Email: ${plan.email}, Plan: ${plan.plan}, Customer: ${plan.customer}`);
+	try {
+		const leads = await readSignupLeads(priorWeek);
+		for (const signup of findNewSignups(leads, newPlans, priorWeek)) {
+			newRows.push(`Email: ${signup.email}, Signup: ${signup.plan || 'Membership'} (${signup.status}), Customer: ${signup.customer}`);
+		}
+	} catch (error) {
+		console.error('CSA Store signup lookup failed:', error.code || error.name);
+		newRows.push('CSA Store signups unavailable for this report.');
+	}
 
-	const textString = `
-New plans:
-	${newPlansText}
+	const text = `
+New plans and signups:
+${newRows.join('\n')}
 
 Cancelled plans:
-	${cancelledCustomersText}
+${cancelledRows.join('\n')}
 `;
+	return { subject, text };
+}
 
-	setTimeout(() => utilities.sendEmail({
-		to: "fullfarmcsa@deckfamilyfarm.com",
-		cc: "jdeck88@gmail.com",
-		subject,
-		text: textString
-	}), 1000);
+async function sendStatusChangeReport() {
+	require('dotenv').config();
+	const utilities = require('./utilities');
+	const priorWeek = utilities.getPreviousWeek(utilities.getToday());
+	const report = await buildStatusChangeReport(priorWeek);
+	try {
+		await utilities.sendEmail({
+			to: 'fullfarmcsa@deckfamilyfarm.com',
+			cc: 'jdeck88@gmail.com',
+			...report,
+		});
+	} finally {
+		utilities.closeEmailTransport();
+	}
 }
 
 if (require.main === module) {
-	sendStatusChangeReport();
+	sendStatusChangeReport().catch(error => {
+		console.error(error);
+		process.exitCode = 1;
+	});
 }
 
-module.exports = { findStatusChanges };
+module.exports = { buildStatusChangeReport, findNewSignups, findStatusChanges };
