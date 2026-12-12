@@ -160,6 +160,40 @@ MAIL_USER=mail_access_email
 ENVIRONMENT=PRODUCTION | DEVELOPMENT
 ```
 
+Delivery order slips
+--------------------
+`delivery_orders.js` exports one US Letter page per order. The delivery report
+email and the run log identify orders that exceed one page. The PDF attachment
+contains the orders that fit.
+
+The slips use `images/full-farm-csa-blog-qr.png` to link to the Deck Family
+Farm blog by default. Set `FULL_FARM_NEWSLETTER_URL` in `localline/.env` to
+use a different public signup URL. Set
+`FULL_FARM_NEWSLETTER_SHORT_URL` to a short public URL leading to the same
+signup for readers of the printed slips. Set `FULL_FARM_NEWSLETTER_URL=` to
+switch the QR code and yellow signup label to a prefilled email.
+
+The **Next pickup** reminder reads Local Line's published pickup dates and
+cutoffs for the order's fulfillment strategy ID. For CSVs without that ID, it
+looks up the Local Line order by number. The member's price-list ordering
+hours can move a pickup cutoff earlier.
+
+Full Farm's regular Friday and Saturday pickup cycles close Wednesday at
+11:59 p.m. Pacific. Tuesday cycles close Sunday at 11:59 p.m. Pacific.
+
+- To view or change a site, go to **Local Line Back Office → Fulfillment →
+  Pick up locations → Edit → Pick up availability**. Set the custom dates or
+  recurring schedule, **Days before**, **Cutoff time**, and **Days in the
+  future** there. Use the location's visibility and price list settings to
+  control where it is offered.
+- To view or change store hours, go to **Price lists → Settings for the
+  member's price list → Open/Close**. The slip prints Pacific time.
+- The first confirmed reminder is saved under
+  `localline/data/delivery_pickup_reminders/<current-pickup-date>/`. After
+  its cutoff passes, a reprint uses the saved reminder because Local Line
+  removes expired dates from its available options. Reprints of past
+  pickups without a saved reminder leave this section blank.
+
 Scripts overview
 - `run.sh`: loads NVM and runs a named script (cron entrypoint)
 - `utilities.js`: Local Line API + email helpers (library, not a cron target)

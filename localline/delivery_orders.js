@@ -1,33 +1,13 @@
-var request = require('request');
 const fs = require('fs');
 const path = require('path');
+const { pipeline } = require('node:stream/promises');
 require('dotenv').config();
 const PDFDocument = require('pdfkit-table');
 const fastcsv = require('fast-csv');
-const ExcelJS = require('exceljs');
+const QRCode = require('qrcode');
 const utilities = require('./utilities');
 const boxContents = require('./box_contents');
-const contentLeft = 54; // 0.75"
-const contentRight = 54;
-
-function resolveProjectAssetPath(relativePath) {
-  const candidates = [
-    path.join(__dirname, relativePath),
-    path.join(process.cwd(), relativePath),
-    path.join(process.cwd(), 'localline', relativePath),
-  ];
-
-  for (const candidate of candidates) {
-    try {
-      fs.accessSync(candidate, fs.constants.R_OK);
-      return candidate;
-    } catch (error) {
-      // Keep trying the next candidate.
-    }
-  }
-
-  return null;
-}
+const { loadPickupReminders, pickupDayKey } = require('./delivery_pickup_reminders');
 
 function attachPdfWriteHandlers(doc, pdfFile, resolve, reject, successMessage) {
   const writeStream = fs.createWriteStream(pdfFile);
@@ -56,10 +36,6 @@ function attachPdfWriteHandlers(doc, pdfFile, resolve, reject, successMessage) {
 
   return writeStream;
 }
-
-const deliveryOrderQrPath = resolveProjectAssetPath(path.join('images', 'qr-code.png'));
-const deliveryOrderSquareQrPath = resolveProjectAssetPath(path.join('images', 'qr-code-square.png'));
-const logoPath = resolveProjectAssetPath('logo.png');
 
 // Shared manual dispositions map (from manual_dispositions.json)
 let MANUAL_DISPOSITIONS = {};
@@ -658,547 +634,424 @@ async function writeSetupPDF(filename, fullfillmentDateEnd) {
   });
 }
 
-async function writeDeliveryOrderPDF(filename, fullfillmentDateEnd) {
-  const vendorOrder = await readVendorOrder('vendor_order.csv');
-  return new Promise((resolve, reject) => {
-    const pdf_file = 'data/delivery_order.pdf';
-    const reviewHeading = 'Leave us a Review!';
-    const reviewPrompt = 'Your feedback helps us grow and helps\nfuture members learn what CSA\nmembership is really like.';
-    const firstPageTopOffset = 36;
-    const reviewQrPath = deliveryOrderSquareQrPath || deliveryOrderQrPath;
+const farmEmail = 'fullfarmcsa@deckfamilyfarm.com';
+const newsletterMailto = `mailto:${farmEmail}?subject=Full%20Farm%20CSA%20newsletter%20signup`;
+const newsletterBlogUrl = 'https://www.deckfamilyfarm.com/blog';
+const newsletterQrAssets = new Map([
+  [newsletterBlogUrl, 'full-farm-csa-blog-qr.png'],
+  ['https://26403a96.sibforms.com/serve/MUIFAO6un1rBGN4adXErvqOWXCxkIWYPp1GIkQZGOieBeVsNZJpLVfHfCQO-DJIv0x77pReGzdXSConcwkFsGL9CBYUwql0kaEMYtGUWzqLNsC8iqevT2lzdKON8f-8gxdSeufM1N3QVHNRhrITCTeHyqby2gwDa8oRhao_1YDx_MzmRDnqfCKRhxdeWZDxwXyRoHb6G1wGAIR_d',
+    'full-farm-csa-email-signup-qr.png'],
+]);
+const orderSlipLogo = path.join(__dirname, 'logo.png');
+const letter = { width: 612, height: 792 };
+const slipColors = { text: '#202823', accent: '#29452f', panel: '#ebf0e8', rule: '#aebbac', highlight: '#f8df6b' };
+const slipGroups = ['Frozen', 'Dairy', 'Tote'];
+const standardSlip = { margin: 37, itemSize: 10.5, rowPadding: 4.5, groupGap: 10, logo: 78 };
+const snugSlip = { margin: 37, itemSize: 10.5, rowPadding: 2.5, groupGap: 7, logo: 62 };
+const denseSlip = { margin: 30, itemSize: 9, rowPadding: 0.65, groupGap: 4, logo: 50 };
+const slipLayouts = [
+  [standardSlip, 'full'],
+  [standardSlip, 'compact'],
+  [standardSlip, 'text'],
+  [snugSlip, 'text'],
+  [denseSlip, 'text'],
+  [denseSlip, 'none'],
+];
 
-    // Create a new PDF document
-    const doc = new PDFDocument({ bufferPages: true });
-    attachPdfWriteHandlers(doc, pdf_file, resolve, reject, 'PDF created successfully.');
-    const pageNumbering = new Map();
-    let reviewQrAvailable = Boolean(reviewQrPath);
+function clean(value) {
+  return String(value ?? '').trim();
+}
 
-    if (!reviewQrAvailable) {
-      console.warn('[delivery_orders] Review QR image unavailable; skipping review block.');
+function publicSignupUrl(value) {
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+      return url.href;
+    }
+  } catch {
+    // A blank or invalid setting has no web destination.
+  }
+  return '';
+}
+
+async function getNewsletter() {
+  const configured = clean(process.env.FULL_FARM_NEWSLETTER_URL ?? newsletterBlogUrl);
+  const url = publicSignupUrl(configured);
+  if (configured && !url) {
+    console.warn('[delivery_orders] Invalid FULL_FARM_NEWSLETTER_URL. Using email signup.');
+  }
+  const destination = url || newsletterMailto;
+  const shortUrl = url && publicSignupUrl(clean(process.env.FULL_FARM_NEWSLETTER_SHORT_URL));
+  const asset = newsletterQrAssets.get(destination);
+  const qrPath = asset && path.join(__dirname, 'images', asset);
+  let qr;
+  try {
+    qr = qrPath && fs.existsSync(qrPath)
+      ? qrPath
+      : await QRCode.toBuffer(destination, { margin: 4, scale: 8, errorCorrectionLevel: 'M' });
+  } catch (error) {
+    console.warn(`[delivery_orders] Newsletter QR unavailable. ${error.message}`);
+  }
+
+  return {
+    destination,
+    qr,
+    fallback: shortUrl ? shortUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') : '',
+    fallbackLink: shortUrl,
+  };
+}
+
+function formatPackingNumber(value) {
+  const number = clean(value);
+  return /^[-+]?\d+\.\d+$/.test(number) ? number.replace(/0+$/, '').replace(/\.$/, '') : number;
+}
+
+function packingQuantity(row) {
+  const quantity = formatPackingNumber(row.Quantity);
+  const packages = formatPackingNumber(row['# of Items']);
+  // Local Line can export a unit quantity of one with a separate package count.
+  if (!quantity || (quantity === '1' && Number(packages) > 1)) return packages;
+  return quantity;
+}
+
+function fulfillmentTime(row, homeDelivery) {
+  if (homeDelivery && clean(row['Fulfillment - Delivery Window'])) {
+    return clean(row['Fulfillment - Delivery Window']);
+  }
+  const delivery = [row['Fulfillment - Delivery Start Time'], row['Fulfillment - Delivery End Time']];
+  const pickup = [row['Fulfillment - Pickup Start Time'], row['Fulfillment - Pickup End Time']];
+  const [start, end] = (homeDelivery && delivery.some(value => clean(value)) ? delivery : pickup)
+    .map(value => clean(value).replace(/^0(\d:)/, '$1'));
+  if (start && end && start !== end) return `${start}–${end}`;
+  return start || end;
+}
+
+function fulfillmentAddress(row) {
+  return clean(row['Fulfillment Address']) || [
+    row['Fulfillment Street Address'], row['Fulfillment City'],
+    [row['Fulfillment State'], row['Fulfillment ZIP Code']].map(clean).filter(Boolean).join(' '),
+  ].map(clean).filter(Boolean).join(', ');
+}
+
+function buildSlipOrders(rows, vendorOrder) {
+  const orders = new Map();
+  const vendorRanks = new Map(vendorOrder.map(({ vendor }, index) => [vendor, index]));
+  rows.sort((a, b) =>
+    clean(a['Last Name']).localeCompare(clean(b['Last Name'])) ||
+    clean(a['First Name']).localeCompare(clean(b['First Name'])) ||
+    clean(a.Email).localeCompare(clean(b.Email))
+  );
+
+  for (const row of rows) {
+    const id = clean(row.Order || row['\ufeffOrder']);
+    const name = [row['First Name'], row['Last Name']].map(clean).filter(Boolean).join(' ') ||
+      clean(row.Customer);
+    const site = clean(row['Fulfillment Name']);
+    const address = fulfillmentAddress(row);
+    const date = clean(row['Fulfillment Date']);
+    const legacyKey = [clean(row.Email) || name, date, site, address].map(value => value.toLowerCase());
+    const key = id ? `order:${id}` : `fulfillment:${JSON.stringify(legacyKey)}`;
+    const type = clean(row['Fulfillment Type']).toLowerCase();
+    const homeDelivery = type === 'delivery' || (!type && /\bhome delivery\b/i.test(site));
+    if (!orders.has(key)) {
+      orders.set(key, {
+        id, name, site, address, homeDelivery,
+        date: utilities.formatFulfillmentDateDisplay(date),
+        pickupDate: pickupDayKey(date),
+        pickupSiteId: clean(row['Fulfillment Strategy ID'] || row['Pickup Site ID']),
+        priceListId: clean(row['Price List ID']),
+        time: fulfillmentTime(row, homeDelivery),
+        phone: clean(row.Phone),
+        email: clean(row.Email),
+        directions: new Set(),
+        instructions: new Set(),
+        items: [],
+      });
+    }
+    const order = orders.get(key);
+    order.phone ||= clean(row.Phone);
+    order.email ||= clean(row.Email);
+    order.address ||= address;
+    order.time ||= fulfillmentTime(row, homeDelivery);
+    for (const value of [row['About This Customer'], row['Delivery Instructions']].map(clean).filter(Boolean)) {
+      order.directions.add(value);
+    }
+    for (const value of [row['Customer Note'], row['Order Note']].map(clean).filter(Boolean)) {
+      order.instructions.add(value);
     }
 
-    const currentPageIndex = () => {
-      const range = doc.bufferedPageRange();
-      return range.start + range.count - 1;
-    };
+    if (clean(row.Category) === 'Membership') continue;
+    const product = clean(row.Product);
+    const variant = clean(row['Package Name']);
+    const quantity = packingQuantity(row);
+    const vendor = clean(row.Vendor);
+    // Historical exports can contain a blank financial row with no product to pack.
+    if (!product && !variant && !quantity && !vendor && !clean(row['Product ID'])) continue;
 
-    const drawStar = (centerX, centerY, outerRadius, fillColor) => {
-      const innerRadius = outerRadius * 0.45;
-      doc.save();
-      doc.fillColor(fillColor);
-      for (let i = 0; i < 10; i++) {
-        const angle = (-Math.PI / 2) + (i * Math.PI / 5);
-        const radius = i % 2 === 0 ? outerRadius : innerRadius;
-        const pointX = centerX + Math.cos(angle) * radius;
-        const pointY = centerY + Math.sin(angle) * radius;
-        if (i === 0) {
-          doc.moveTo(pointX, pointY);
-        } else {
-          doc.lineTo(pointX, pointY);
-        }
-      }
-      doc.closePath().fill();
-      doc.restore();
-    };
+    const disposition = computeDispositionForRow(row, MANUAL_DISPOSITIONS, MANUAL_DISPOSITIONS_LOWER);
+    const boxName = getBoxContentName(row.Category);
+    const packingNotes = clean(row['Back Office Note']).split(/\s+\|\s+/)
+      .filter(note => /\b(?:pack(?:ed)? separately|packing instructions?|substitut\w*|missing|out of stock|(?:packing|delivery) note|delivery instructions?)\b/i.test(note) &&
+        !note.startsWith('Box Contents from '));
+    const notes = new Set([
+      boxName && `From ${boxName}`, clean(row['Packing Instructions']), clean(row['Item Note']), ...packingNotes,
+    ].filter(Boolean));
+    order.items.push({
+      name: [product, variant].filter(Boolean).join(' · '),
+      sortName: `${product} - ${variant}`,
+      quantity: [quantity, clean(row['Item Unit'])].filter(Boolean).join(' '),
+      vendor,
+      notes,
+      group: slipGroups.find(group => group.toLowerCase() === disposition),
+    });
+  }
 
-    const drawGoogleWord = (x, y, options = {}) => {
-      const letters = [
-        { char: 'G', color: '#4285F4' },
-        { char: 'o', color: '#DB4437' },
-        { char: 'o', color: '#F4B400' },
-        { char: 'g', color: '#4285F4' },
-        { char: 'l', color: '#0F9D58' },
-        { char: 'e', color: '#DB4437' },
-      ];
-      let cursorX = x;
-      const fontSize = options.fontSize || 12;
-      const opacity = options.opacity ?? 1;
-      doc.save();
-      doc.font('Helvetica-Bold').fontSize(fontSize).fillOpacity(opacity);
-      for (const letter of letters) {
-        const width = doc.widthOfString(letter.char);
-        doc.fillColor(letter.color).text(letter.char, cursorX, y, {
-          lineBreak: false,
-        });
-        cursorX += width;
-      }
-      doc.restore();
-      return cursorX;
-    };
-
-    // Initialize variables to group items by "Fulfillment Name"
-    const customers = {}; // Store customer data including attributes
-
-    const sortedData = [];
-
-    // Read the CSV file and sort by "Customer Name" before processing
-    let rowCount = 0;
-    fs.createReadStream(filename)
-      .pipe(fastcsv.parse({ headers: true, ignoreEmpty: true }))
-      .on('error', error => console.error('🚨 Stream Error:', error))
-      .on('data-invalid', (row, rowNumber) => {
-        console.warn(`⚠️ Invalid row at ${rowNumber}:`, row);
-      })
-      .on('data', (row) => {
-        rowCount++;
-        sortedData.push(row);
-      })
-      .on('end', async () => {
-        console.log(`Finished parsing. ${rowCount} total rows processed.`);
-        sortedData.sort((a, b) =>
-          a['Last Name'].localeCompare(b['Last Name']) ||
-          a['First Name'].localeCompare(b['First Name']) ||
-          a['Email'].localeCompare(b['Email'])
-        );
-
-        // Prepare vendorOrderMap for sorting items inside sections
-        const vendorOrderMap = {};
-        vendorOrder.forEach((vendorObj, index) => {
-          vendorOrderMap[vendorObj.vendor] = index;
-        });
-        const defaultOrderValue = vendorOrder.length;
-
-        // Process the sorted data
-        sortedData.forEach((row) => {
-          const customerName = `${row['Last Name']}, ${row['First Name']}`;
-          const email = `${row['Email']}`;
-          const product = row['Product'] + ' - ' + row['Package Name'];
-          let quantity = Math.round(parseFloat(row['Quantity']));
-          const numItems = Math.round(parseFloat(row['# of Items']));
-          const itemUnit = row['Item Unit'];
-          const vendor = row['Vendor'];
-          const category = row['Category'];
-          const boxContentName = getBoxContentName(category);
-          const customerPhone = row['Phone'];
-          const company = row['About This Customer'];
-          const fullfillmentName = row['Fulfillment Name'];
-          const fullfillmentAddress = row['Fulfillment Address'];
-          const rawFullfillmentDate = row['Fulfillment Date'];
-          const fullfillmentDate = utilities.formatFulfillmentDateDisplay(rawFullfillmentDate);
-          const customerNote = row['Customer Note'];
-          const startTime = row['Fulfillment - Pickup Start Time'];
-          const endTime = row['Fulfillment - Pickup End Time'];
-
-          const disposition = computeDispositionForRow(
-            row,
-            MANUAL_DISPOSITIONS,
-            MANUAL_DISPOSITIONS_LOWER
-          );
-
-          let timeRange = '';
-          if (startTime && endTime) {
-            timeRange = startTime + ' to ' + endTime;
-          }
-
-          // If # of Items is > 1 and quantity is 1, update quantity to be numItems
-          if (numItems > 1 && quantity == 1) {
-            quantity = numItems;
-          }
-
-          const customerKey = [
-            email,
-            rawFullfillmentDate,
-            fullfillmentName,
-            fullfillmentAddress,
-          ].map(value => String(value || '').trim().toLowerCase()).join('|');
-
-          // Initialize customer bucket
-          if (!customers[customerKey]) {
-            customers[customerKey] = {
-              products: [],
-              customerName: customerName,
-              phone: customerPhone,
-              company: company,
-              fullfillmentName: fullfillmentName,
-              fullfillmentAddress: fullfillmentAddress,
-              fullfillmentDate: fullfillmentDate,
-              timeRange: timeRange,
-              customerNote: customerNote,
-              boxContents: {},
-            };
-          }
-
-          if (category !== 'Membership') {
-            customers[customerKey].products.push({
-              product,
-              quantity,
-              itemUnit,
-              vendor,
-              disposition,
-            });
-
-            if (boxContentName && row['Product']) {
-              customers[customerKey].boxContents[boxContentName] ||= new Set();
-              customers[customerKey].boxContents[boxContentName].add(row['Product']);
-            }
-          }
-        });
-
-        // Iterate through items and generate the PDF content
-        for (const email of Object.keys(customers)) {
-          const customerData = customers[email];
-
-          if (customerData.products.length > 0) {
-            const orderStartPage = currentPageIndex();
-            // Logo + header
-            const image = 'logo.png';
-            const leftMargin = contentLeft;
-            const rightMargin = contentRight;
-            const x = leftMargin; // X-coordinate (left)
-            const y = firstPageTopOffset; // X/Y origin for the first-page header block
-            const width = 60; // Image width in pixels
-            const height = 60; // Image height in pixels
-            const lineSpacing = 15;
-
-            if (logoPath) {
-              doc.image(logoPath, x, y + 10, { width, height });
-            }
-
-            let textX = x + width + 10;
-            let textY = y;
-            const logoBottom = y + height + 10;
-            const headerRightWidth = doc.page.width - rightMargin - textX;
-            const fullWidth = doc.page.width - leftMargin - rightMargin;
-
-            doc.font('Helvetica');
-
-            const splitTextByHeight = (text, width, maxHeight) => {
-              if (maxHeight <= 0) return ['', text];
-              const words = text.split(/\s+/);
-              let low = 1;
-              let high = words.length;
-              let best = 0;
-              while (low <= high) {
-                const mid = Math.floor((low + high) / 2);
-                const candidate = words.slice(0, mid).join(' ');
-                const height = doc.heightOfString(candidate, { width });
-                if (height <= maxHeight) {
-                  best = mid;
-                  low = mid + 1;
-                } else {
-                  high = mid - 1;
-                }
-              }
-              if (best === 0) return ['', text];
-              const first = words.slice(0, best).join(' ');
-              const rest = words.slice(best).join(' ');
-              return [first, rest];
-            };
-
-            const drawWrappedBlock = (label, value) => {
-              const blockText = `${label}       ${value}`;
-              if (textY < logoBottom) {
-                const availableHeight = logoBottom - textY;
-                const blockHeight = doc.heightOfString(blockText, { width: headerRightWidth });
-                if (blockHeight <= availableHeight) {
-                  doc.fontSize(12).text(blockText, textX, textY, { width: headerRightWidth });
-                  textY += blockHeight + lineSpacing;
-                  return;
-                }
-                const [first, rest] = splitTextByHeight(blockText, headerRightWidth, availableHeight);
-                if (first) {
-                  const firstHeight = doc.heightOfString(first, { width: headerRightWidth });
-                  doc.fontSize(12).text(first, textX, textY, { width: headerRightWidth });
-                  textY += firstHeight + lineSpacing;
-                }
-                textY = Math.max(textY, logoBottom + lineSpacing);
-                if (rest) {
-                  const restHeight = doc.heightOfString(rest, { width: fullWidth });
-                  doc.fontSize(12).text(rest, leftMargin, textY, { width: fullWidth });
-                  textY += restHeight + lineSpacing;
-                }
-                return;
-              }
-              const fullHeight = doc.heightOfString(blockText, { width: fullWidth });
-              doc.fontSize(12).text(blockText, leftMargin, textY, { width: fullWidth });
-              textY += fullHeight + lineSpacing;
-            };
-
-            doc.fontSize(16).font('Helvetica-Bold').text('Delivery Order Ticket', textX, textY, {
-              width: Math.max(120, headerRightWidth - 120),
-            });
-            textY += doc.currentLineHeight() + 4;
-
-            // Customer details
-            doc.font('Helvetica');
-            doc.fontSize(12).text(`Date:        ${customerData.fullfillmentDate}`, textX, textY, { width: headerRightWidth });
-            textY += lineSpacing;
-            doc.fontSize(12).text(`Name:        ${customerData.customerName}`, textX, textY, { width: headerRightWidth });
-            textY += lineSpacing;
-            doc.fontSize(12).text(`Phone:       ${customerData.phone}`, textX, textY, { width: headerRightWidth });
-            textY += lineSpacing;
-
-            // Drop site and time range
-            let timeRangeText = customerData.timeRange ? ` (${customerData.timeRange})` : '';
-            const fullText = `Drop Site:   ${customerData.fullfillmentName}${timeRangeText}`;
-            doc.fontSize(12).text(fullText, textX, textY, { width: headerRightWidth });
-            textY += lineSpacing;
-
-            // Address (keep aligned under Name/Phone/Drop Site)
-            let text = `Address:       ${customerData.fullfillmentAddress}`;
-            let textHeight = doc.heightOfString(text, { width: headerRightWidth });
-            doc.fontSize(12).text(text, textX, textY, { width: headerRightWidth });
-            textY += textHeight + lineSpacing;
-
-            // Directions (if available)
-            if (customerData.company !== '') {
-              drawWrappedBlock('Directions:', customerData.company);
-            }
-
-            // Customer Notes (if available)
-            if (customerData.customerNote !== '') {
-              drawWrappedBlock('Customer Notes:', customerData.customerNote);
-            }
-
-            const headerBottom = Math.max(textY, y + height + 10);
-            doc.x = leftMargin;
-            doc.y = headerBottom + 10;
-
-            // 🔹 Sort products by vendor order then product name (no location)
-            const items = customerData.products.slice().sort((a, b) => {
-              const orderA = vendorOrderMap.hasOwnProperty(a.vendor)
-                ? vendorOrderMap[a.vendor]
-                : defaultOrderValue;
-              const orderB = vendorOrderMap.hasOwnProperty(b.vendor)
-                ? vendorOrderMap[b.vendor]
-                : defaultOrderValue;
-
-              if (orderA !== orderB) return orderA - orderB;
-
-              if (a.product < b.product) return -1;
-              if (a.product > b.product) return 1;
-              return 0;
-            });
-
-            // 🔹 Group items by disposition → Frozen/Dairy/Tote
-            const groupedItems = {
-              'Frozen Items': [],
-              'Dairy Items': [],
-              'Tote Items': [],
-            };
-
-            items.forEach(item => {
-              const tag = (item.disposition || '').toLowerCase();
-              let section;
-              if (tag === 'frozen') {
-                section = 'Frozen Items';
-              } else if (tag === 'dairy') {
-                section = 'Dairy Items';
-              } else {
-                // null/blank or anything else
-                section = 'Tote Items';
-              }
-              groupedItems[section].push(item);
-            });
-
-            const sectionOrder = ['Frozen Items', 'Dairy Items', 'Tote Items'];
-
-            // 🔹 Render sections in the desired order
-            const pageBottom = doc.page.height - doc.page.margins.bottom;
-            const tableWidth = doc.page.width - leftMargin - rightMargin;
-
-            for (const section of sectionOrder) {
-              const sectionItems = groupedItems[section];
-
-              if (sectionItems.length > 0) {
-                const sectionHeaderHeight = doc.fontSize(14).heightOfString(section, {
-                  width: tableWidth,
-                });
-                const tableHeaderHeight = doc.fontSize(8).heightOfString('Product', {
-                  width: tableWidth,
-                }) + 8;
-                const sampleRowHeight = doc.fontSize(8).heightOfString('A', {
-                  width: tableWidth,
-                }) + 6;
-                const minSectionHeight = sectionHeaderHeight + tableHeaderHeight + sampleRowHeight + 36;
-                if (doc.y + minSectionHeight > pageBottom) {
-                  doc.addPage();
-                }
-
-                doc.moveDown(0.2);
-                doc.fontSize(14).text(section, { bold: true });
-                textY += lineSpacing + 14;
-
-                const itemsAsData = sectionItems.map(item => [
-                  item.product,
-                  item.quantity,
-                  item.itemUnit,
-                  item.vendor,
-                  '' // Packed column
-                ]);
-
-                const table = {
-                  title: '',
-                  headers: ['Product', 'Quantity', 'Unit', 'Vendor', 'Packed'],
-                  rows: itemsAsData
-                };
-
-                const tableStartX = leftMargin;
-                const tableStartY = doc.y;
-                const productWidth = Math.floor(tableWidth * 0.45);
-                const vendorWidth = Math.floor(tableWidth * 0.25);
-                const smallWidth = Math.floor((tableWidth - productWidth - vendorWidth) / 3);
-                const columnsSize = [
-                  productWidth,
-                  smallWidth,
-                  smallWidth,
-                  vendorWidth,
-                  tableWidth - productWidth - vendorWidth - (smallWidth * 2),
-                ];
-
-                await doc.table(table, {
-                  x: tableStartX,
-                  y: tableStartY,
-                  absolutePosition: true,
-                  columnsSize,
-                  columnSpacing: 2,
-                  padding: 2,
-                });
-              }
-            }
-
-            doc.moveDown();
-
-            const boxContentNotes = Object.entries(customerData.boxContents || {})
-              .map(([boxName, products]) => {
-                const productList = [...products]
-                  .filter(Boolean)
-                  .sort((a, b) => a.localeCompare(b))
-                  .join('; ');
-                return productList
-                  ? `${boxName} contents included above: ${productList}.`
-                  : '';
-              })
-              .filter(Boolean);
-
-            if (boxContentNotes.length > 0) {
-              const boxHeading = 'Box contents listed above';
-              const boxText = boxContentNotes.join('\n');
-              const headingHeight = doc.font('Helvetica-Bold').fontSize(11).heightOfString(boxHeading, {
-                width: tableWidth,
-              });
-              const noteHeight = doc.font('Helvetica').fontSize(10).heightOfString(boxText, {
-                width: tableWidth,
-              });
-
-              if (doc.y + headingHeight + noteHeight + 18 > pageBottom) {
-                doc.addPage();
-              }
-
-              doc.font('Helvetica-Bold').fontSize(11).text(boxHeading, {
-                width: tableWidth,
-              });
-              doc.moveDown(0.15);
-              doc.font('Helvetica').fontSize(10).text(boxText, {
-                width: tableWidth,
-              });
-              doc.moveDown(0.5);
-            }
-
-            // Footer note
-            const footerText = "Please check your tote and the meat/dairy coolers for all listed items, and email fullfarmcsa@deckfamilyfarm.com if anything is missing so we can issue you a credit.";
-            doc.fontSize(12).font('Helvetica-Oblique').text(footerText, doc.x, doc.y, {
-              width: tableWidth,
-            });
-
-            const orderEndPage = currentPageIndex();
-            const totalOrderPages = orderEndPage - orderStartPage + 1;
-
-            if (totalOrderPages === 1 && reviewQrAvailable) {
-              const reviewTop = doc.y + 12;
-              const reviewBoxPadding = 8;
-              const reviewBoxWidth = Math.floor(tableWidth * 0.5);
-              const reviewImageSize = 64;
-              const reviewGap = 10;
-              const reviewHeadingGap = 4;
-              const reviewHeadingFontSize = 11;
-              const reviewPromptFontSize = 8;
-              const reviewTextWidth = reviewBoxWidth - reviewImageSize - reviewGap - (reviewBoxPadding * 2);
-              const headingHeight = doc.font('Helvetica-Bold').fontSize(reviewHeadingFontSize).heightOfString(reviewHeading, {
-                width: reviewTextWidth,
-              });
-              const promptHeight = doc.font('Helvetica').fontSize(reviewPromptFontSize).heightOfString(reviewPrompt, {
-                width: reviewTextWidth,
-              });
-              const reviewContentHeight = Math.max(
-                reviewImageSize,
-                headingHeight + reviewHeadingGap + promptHeight
-              );
-              const reviewBlockHeight = reviewContentHeight + (reviewBoxPadding * 2);
-              const remainingHeight = pageBottom - reviewTop;
-
-              if (remainingHeight >= reviewBlockHeight) {
-                const reviewBoxX = leftMargin + tableWidth - reviewBoxWidth;
-                const reviewBoxY = reviewTop;
-                const reviewContentTop = reviewBoxY + reviewBoxPadding;
-                const reviewImageX = reviewBoxX + reviewBoxPadding;
-                const reviewImageY = reviewContentTop;
-                const reviewTextX = reviewImageX + reviewImageSize + reviewGap;
-                const reviewTextY = reviewContentTop;
-
-                doc.save();
-                try {
-                  doc.roundedRect(reviewBoxX, reviewBoxY, reviewBoxWidth, reviewBlockHeight, 8)
-                    .lineWidth(1)
-                    .strokeColor('#cfcfcf')
-                    .stroke();
-                  doc.image(reviewQrPath, reviewImageX, reviewImageY, {
-                    width: reviewImageSize,
-                    height: reviewImageSize,
-                  });
-                  doc.font('Helvetica-Bold').fontSize(reviewHeadingFontSize).fillColor('black')
-                    .text(reviewHeading, reviewTextX, reviewTextY, { width: reviewTextWidth });
-                  doc.font('Helvetica').fontSize(reviewPromptFontSize).fillColor('black')
-                    .text(reviewPrompt, reviewTextX, reviewTextY + headingHeight + reviewHeadingGap, {
-                      width: reviewTextWidth,
-                    });
-                  doc.y = reviewBoxY + reviewBlockHeight;
-                } catch (error) {
-                  reviewQrAvailable = false;
-                  console.warn(`[delivery_orders] Unable to render review QR image; skipping review block. ${error.message}`);
-                }
-                doc.restore();
-              }
-            }
-
-            for (let i = 0; i < totalOrderPages; i++) {
-              pageNumbering.set(orderStartPage + i, {
-                page: i + 1,
-                total: totalOrderPages,
-                date: customerData.fullfillmentDate,
-                name: customerData.customerName,
-              });
-            }
-
-            doc.addPage();
-          }
-        }
-
-        const pageRange = doc.bufferedPageRange();
-        for (let i = pageRange.start; i < pageRange.start + pageRange.count; i++) {
-          const info = pageNumbering.get(i);
-          if (!info) continue;
-          doc.switchToPage(i);
-          const pageLabel = `Page ${info.page} of ${info.total} | ${info.date}`;
-          if (info.page > 1) {
-            doc.fontSize(10)
-              .fillColor('black')
-              .text(`Name: ${info.name}`, contentLeft, 10, {
-                width: (doc.page.width - contentLeft - contentRight) / 2,
-                align: 'left',
-              });
-          }
-          doc.fontSize(9)
-            .fillColor('gray')
-            .text(pageLabel, contentLeft, 10, {
-              width: doc.page.width - contentLeft - contentRight,
-              align: 'right',
-            });
-        }
-
-        doc.end();
-      });
+  return [...orders.values()].filter(order => order.items.length).map(order => {
+    // Preserve the packing order by vendor rank, then the original product and package sort key.
+    order.items.sort((a, b) =>
+      (vendorRanks.get(a.vendor) ?? vendorOrder.length) - (vendorRanks.get(b.vendor) ?? vendorOrder.length) ||
+      (a.sortName < b.sortName ? -1 : a.sortName > b.sortName ? 1 : 0)
+    );
+    order.groups = slipGroups.map(group => ({ name: group, items: order.items.filter(item => item.group === group) }))
+      .filter(group => group.items.length);
+    return order;
   });
+}
+
+function pickupReminder(groups) {
+  const present = new Set(groups.map(group => group.name));
+  const containers = [['Tote', 'tote'], ['Frozen', 'freezer'], ['Dairy', 'dairy cooler']]
+    .filter(([group]) => present.has(group)).map(([, container]) => container);
+  if (!containers.length) return '';
+  return `At pickup, check your ${new Intl.ListFormat('en-US').format(containers)}.`;
+}
+
+function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup) {
+  const { margin, itemSize, rowPadding, groupGap, logo } = style;
+  const compact = style !== standardSlip;
+  const width = letter.width - margin * 2;
+  const drawings = [];
+  let y = margin;
+
+  function textAt(text, x, top, availableWidth, size, options = {}) {
+    if (!text) return 0;
+    const { bold, color = slipColors.text, align, link } = options;
+    const font = bold ? 'Helvetica-Bold' : 'Helvetica';
+    const textOptions = { width: availableWidth, align, link };
+    const height = doc.font(font).fontSize(size).heightOfString(text, textOptions);
+    drawings.push(() => doc.font(font).fontSize(size).fillColor(color)
+      .text(text, x, top, { ...textOptions, height: Infinity }));
+    return height;
+  }
+
+  function line(text, size, options, gap = 0) {
+    if (text) y += textAt(text, margin, y, width, size, options) + gap;
+  }
+
+  const headerX = margin + logo + (compact ? 11 : 16);
+  const headerWidth = letter.width - margin - headerX;
+  const headerLine = (text, size, color, gap = 0) => {
+    if (text) y += textAt(text, headerX, y, headerWidth, size, { color }) + gap;
+  };
+  drawings.push(() => doc.image(orderSlipLogo, margin, margin, { width: logo, height: logo }));
+  y += compact ? 1 : 3;
+  headerLine('Your Full Farm Order', compact ? 9 : 10, slipColors.accent, 2);
+  headerLine(order.name || (order.id ? `Order ${order.id}` : 'Member order'), compact ? 23 : 28, slipColors.text, 2);
+  const destination = order.homeDelivery ? 'Home delivery' : order.site;
+  headerLine([destination, order.time].filter(Boolean).join('  ·  '), compact ? 10 : 12, slipColors.accent, 2);
+  headerLine([order.date, !order.homeDelivery && order.address].filter(Boolean).join('  ·  '), compact ? 9 : 10);
+  if (order.homeDelivery) headerLine(order.address, compact ? 9 : 10);
+  y = Math.max(y, margin + logo) + (compact ? groupGap : 13);
+
+  const detailSize = compact ? 9 : 10;
+  const shownDetails = new Set();
+  const detail = (label, value) => {
+    if (!value || shownDetails.has(value)) return;
+    line(`${label}: ${value}`, detailSize, {}, 2);
+    shownDetails.add(value);
+  };
+  detail('Contact', order.phone || (order.homeDelivery ? order.email : ''));
+  for (const value of order.directions) detail('Directions', value);
+  for (const value of order.instructions) detail('Order instructions', value);
+  if (shownDetails.size) y += compact ? 1 : 3;
+
+  const inset = compact ? 7 : 10;
+  const vendorX = margin + width * 0.65;
+  const minQuantityWidth = width * 0.105 - inset;
+  doc.font('Helvetica-Bold').fontSize(itemSize);
+  const quantityWidth = order.items.reduce((widest, item) => Math.max(widest,
+    Math.min(doc.widthOfString(item.quantity) + 1, width * 0.22)), minQuantityWidth);
+  const quantityX = vendorX - inset - quantityWidth;
+  const packedWidth = compact ? 37 : 43;
+  const packedX = margin + width - packedWidth;
+  const checkSize = compact ? 10 : 11;
+  const checkX = packedX + (packedWidth - checkSize) / 2;
+  const itemX = margin + inset;
+  const productWidth = quantityX - itemX - inset;
+  const vendorWidth = packedX - vendorX - inset;
+
+  for (const group of order.groups) {
+    const headingHeight = compact ? (style === denseSlip ? 15 : 19) : 25;
+    const headingY = y;
+    drawings.push(() => doc.roundedRect(margin, headingY, width, headingHeight, 4).fill(slipColors.panel));
+    textAt(group.name, itemX, headingY + (compact ? 2 : 4), productWidth, compact ? 11 : 14,
+      { color: slipColors.accent });
+    for (const [label, x, columnWidth] of [
+      ['QTY', quantityX, quantityWidth], ['VENDOR', vendorX, vendorWidth], ['PACKED', packedX, packedWidth],
+    ]) {
+      textAt(label, x, headingY + (compact ? 3 : 8), columnWidth, 8,
+        { color: slipColors.accent, align: label === 'PACKED' ? 'center' : 'left' });
+    }
+    y += headingHeight;
+
+    for (const item of group.items) {
+      const top = y + rowPadding;
+      let productHeight = textAt(item.name, itemX, top, productWidth, itemSize);
+      for (const note of item.notes) {
+        productHeight += textAt(note, itemX, top + productHeight, productWidth, detailSize);
+      }
+      const quantityHeight = textAt(item.quantity, quantityX, top, quantityWidth, itemSize, { bold: true });
+      const vendorHeight = textAt(item.vendor, vendorX, top, vendorWidth, itemSize);
+      const rowHeight = Math.max(productHeight, quantityHeight, vendorHeight, checkSize) + rowPadding * 2;
+      const checkY = y + (rowHeight - checkSize) / 2;
+      y += rowHeight;
+      const ruleY = y;
+      drawings.push(() => {
+        doc.rect(checkX, checkY, checkSize, checkSize).lineWidth(0.75).stroke(slipColors.text);
+        doc.moveTo(margin, ruleY).lineTo(margin + width, ruleY).lineWidth(0.35).stroke(slipColors.rule);
+      });
+    }
+    y += groupGap;
+  }
+
+  const pickup = order.homeDelivery ? '' : pickupReminder(order.groups);
+  const missing = `Missing something? Email ${farmEmail} for a credit.`;
+  if (panel === 'none') {
+    line([pickup, `Missing items? ${farmEmail}.`].filter(Boolean).join(' '), 9);
+  } else {
+    line(pickup, compact ? 9 : 10.5, {}, 4);
+    line(missing, detailSize, {});
+    if (nextPickup) {
+      const [heading, date] = nextPickup;
+      const headingWidth = doc.font('Helvetica-Bold').fontSize(detailSize).widthOfString(heading);
+      const dateWidth = doc.font('Helvetica').fontSize(detailSize).widthOfString(date);
+      if (Math.max(headingWidth, dateWidth) < width - 1) {
+        y += 6;
+        line(heading, detailSize, { bold: true, color: slipColors.accent }, 1);
+        line(date, detailSize);
+      }
+    }
+    const mode = !newsletter.qr && panel === 'compact' ? 'text' : panel;
+    const qrSize = newsletter.qr ? { full: 78, compact: 60 }[mode] || 0 : 0;
+    const panelTop = y + (compact ? 5 : 9);
+    const padding = mode === 'full' ? 10 : mode === 'compact' ? 6 : 0;
+    const scanLabel = ['Scan to get the', 'newsletter by email'];
+    const newsletterTitle = 'This week at Full Farm';
+    const scanX = margin + padding;
+    doc.font('Helvetica-Bold').fontSize(9);
+    const scanWidth = qrSize ? Math.max(...scanLabel.map(text => doc.widthOfString(text))) + 12 : 0;
+    const scanHeight = qrSize ? doc.heightOfString(scanLabel.join('\n'), { width: scanWidth }) + 8 : 0;
+    const qrX = scanX + scanWidth + 18;
+    const qrY = panelTop + padding;
+    const textX = qrSize ? qrX + qrSize + 14 : scanX;
+    const textWidth = margin + width - padding - textX;
+    const panelDrawingsStart = drawings.length;
+    y = qrY + (qrSize ? (mode === 'full' ? 14 : 24) : 0);
+    if (mode === 'full') {
+      y += textAt(newsletterTitle, textX, y, textWidth, 16,
+        { color: slipColors.accent, link: newsletter.destination }) + 3;
+      y += textAt('See what’s in season, what’s on sale,\nand what’s happening on the farm.',
+        textX, y, textWidth, 10.5);
+      if (newsletter.fallback) {
+        y += 4 + textAt(newsletter.fallback, textX, y + 4, textWidth, detailSize,
+          { color: slipColors.accent, link: newsletter.fallbackLink });
+      }
+    } else {
+      const invitation = [newsletterTitle, newsletter.fallback].filter(Boolean).join(' · ');
+      y += textAt(invitation, textX, y, textWidth, detailSize,
+        { color: slipColors.accent, link: newsletter.destination });
+    }
+    y = Math.max(y, qrY + qrSize) + 5;
+    y += textAt(`Want help signing up? Call us at 541-321-0925 or email at ${farmEmail}`,
+      scanX, y, width - padding * 2, detailSize) + padding;
+    if (padding) {
+      const panelHeight = y - panelTop;
+      drawings.splice(panelDrawingsStart, 0, () => doc.roundedRect(margin, panelTop, width, panelHeight, 7)
+        .fill(slipColors.panel));
+    }
+    if (qrSize) {
+      const arrowY = qrY + qrSize / 2;
+      const scanY = arrowY - scanHeight / 2;
+      const arrowTip = qrX - 3;
+      drawings.push(() => {
+        doc.roundedRect(scanX, scanY, scanWidth, scanHeight, 3).fill(slipColors.highlight);
+        doc.link(scanX, scanY, scanWidth, scanHeight, newsletter.destination);
+        doc.save().lineWidth(1).lineCap('round').lineJoin('round')
+          .moveTo(scanX + scanWidth + 3, arrowY).lineTo(arrowTip, arrowY)
+          .moveTo(arrowTip - 2.5, arrowY - 2.5).lineTo(arrowTip, arrowY).lineTo(arrowTip - 2.5, arrowY + 2.5)
+          .stroke(slipColors.accent).restore();
+        doc.image(newsletter.qr, qrX, qrY, {
+          width: qrSize, height: qrSize, link: newsletter.destination,
+        });
+      });
+      textAt(scanLabel.join('\n'), scanX, scanY + 4, scanWidth, 9, { bold: true, align: 'center' });
+    }
+  }
+
+  return { bottom: y, draw: () => drawings.forEach(draw => draw()) };
+}
+
+async function writeDeliveryOrderPDF(filename) {
+  const rows = [];
+  const [vendorOrder, newsletter] = await Promise.all([
+    readVendorOrder(path.join(__dirname, 'vendor_order.csv')),
+    getNewsletter(),
+    pipeline(fs.createReadStream(filename), fastcsv.parse({ headers: true, ignoreEmpty: true }),
+      async source => { for await (const row of source) rows.push(row); }),
+  ]);
+  const orders = buildSlipOrders(rows, vendorOrder);
+  const pickupReminders = await loadPickupReminders(orders);
+  const pdfPath = 'data/delivery_order.pdf';
+  const doc = new PDFDocument({
+    autoFirstPage: false, size: 'LETTER', layout: 'portrait', margin: 0,
+    info: { Title: 'Your Full Farm Order' },
+  });
+  // PDFKit can measure text without a page when position and text widths are supplied.
+  doc.x = 0;
+  doc.y = 0;
+  const skippedOrders = [];
+  let pageCount = 0;
+  for (const order of orders) {
+    let fitted;
+    for (const [style, panel] of slipLayouts) {
+      const nextPickup = style === standardSlip ? pickupReminders.get(order) : null;
+      const bottom = letter.height - style.margin;
+      let layout = measureOrderSlip(doc, order, newsletter, style, panel, nextPickup);
+      if (layout.bottom > bottom && nextPickup) {
+        layout = measureOrderSlip(doc, order, newsletter, style, panel);
+      }
+      if (layout.bottom <= bottom) {
+        fitted = layout;
+        break;
+      }
+    }
+    if (!fitted) {
+      const identity = order.id ? `Order ${order.id}` : [order.name || 'Unnamed order', order.site || order.address].filter(Boolean).join(' · ');
+      const warning = `${identity}${order.date ? ` (${order.date})` : ''} exceeds the one-page limit (${order.items.length} items).`;
+      skippedOrders.push(warning);
+      console.warn(`[delivery_orders] ${warning}`);
+      continue;
+    }
+    doc.addPage();
+    fitted.draw();
+    pageCount++;
+  }
+  doc.end();
+  if (pageCount) {
+    await pipeline(doc, fs.createWriteStream(pdfPath));
+    console.log(`Delivery order PDF created with ${pageCount} page(s).`);
+  }
+  return { pdfPath: pageCount ? pdfPath : null, pageCount, skippedOrders };
 }
 
 // Build customer delivery orders (picklists)
@@ -1255,19 +1108,23 @@ async function delivery_order(fullfillmentDateStart, fullfillmentDateEnd, testin
 
     // ---------- Delivery Orders PDF ----------
     try {
-      const delivery_order_pdf = await writeDeliveryOrderPDF(operational_orders_file_path, fullfillmentDateEnd);
+      const { pdfPath, pageCount, skippedOrders } = await writeDeliveryOrderPDF(operational_orders_file_path);
+      const report = [
+        pdfPath ? `The delivery order PDF contains ${pageCount} page${pageCount === 1 ? '' : 's'}.` : 'No delivery order slips were generated.',
+        ...skippedOrders,
+      ].join('\n');
 
       const emailOptions = {
         to: "fullfarmcsa@deckfamilyfarm.com",
         cc: "jdeck88@gmail.com",
         subject: 'FFCSA Reports: Delivery Orders for ' + fullfillmentDateEnd,
-        text: "Please see the attached file.  Reports are generated twice per week in advance of fullfillment dates.",
-        attachments: [
+        text: report,
+        attachments: pdfPath ? [
           {
             filename: 'delivery_orders.pdf',
-            content: fs.readFileSync(delivery_order_pdf),
+            content: fs.readFileSync(pdfPath),
           },
-        ],
+        ] : [],
       };
 
       if (testing) {
@@ -1355,6 +1212,10 @@ const fullfillmentDateObject = {
 };
 */
 
-const fullfillmentDateObject = utilities.getConfiguredFullfillmentDate();
-const TESTING = utilities.getTestingMode(false);
-delivery_order(fullfillmentDateObject.start, fullfillmentDateObject.end, TESTING);
+if (require.main === module) {
+  const fullfillmentDateObject = utilities.getConfiguredFullfillmentDate();
+  const TESTING = utilities.getTestingMode(false);
+  delivery_order(fullfillmentDateObject.start, fullfillmentDateObject.end, TESTING);
+}
+
+module.exports = { delivery_order };

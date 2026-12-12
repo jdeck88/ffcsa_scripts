@@ -38,11 +38,12 @@ async function sendWithRetry(mailData, attempts = 5) {
 }
 
 
-function getJsonFromUrl(url, accessToken) {
+function getJsonFromUrl(url, accessToken, { timeout } = {}) {
     return new Promise((resolve, reject) => {
         var options = {
             'method': 'GET',
             'url': url,
+            timeout,
             'headers': {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${accessToken}`
@@ -93,12 +94,13 @@ function formatDate(inputDate) {
 }
 
 // This is our login
-function getAccessToken() {
+function getAccessToken({ timeout } = {}) {
     return new Promise((resolve, reject) => {
 
         var options = {
             'method': 'POST',
             'url': 'https://localline.ca/api/backoffice/v2/token',
+            timeout,
             'headers': {
                 'Content-Type': 'application/json'
             },

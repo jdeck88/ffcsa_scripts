@@ -9,6 +9,7 @@
     "nodemailer": "^6.9.7",
     "path": "^0.12.7",
     "pdfkit-table": "^0.1.99",
+    "qrcode": "^1.5.4",
     "request": "^2.88.2",
     "xlsx": "^0.18.5"
   }
