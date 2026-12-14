@@ -181,6 +181,12 @@ hours can move a pickup cutoff earlier.
 Full Farm's regular Friday and Saturday pickup cycles close Wednesday at
 11:59 p.m. Pacific. Tuesday cycles close Sunday at 11:59 p.m. Pacific.
 
+The holiday notice in `localline/delivery_holidays.json` prints for orders
+scheduled for December 15–24, 2026. The slip uses `closedFulfillmentDates`
+to skip December 25, 26, and 29 in next-pickup reminders. Restart dates and
+deadlines come from published Local Line pickup options. Change checkout
+availability in Local Line.
+
 - To view or change a site, go to **Local Line Back Office → Fulfillment →
   Pick up locations → Edit → Pick up availability**. Set the custom dates or
   recurring schedule, **Days before**, **Cutoff time**, and **Days in the

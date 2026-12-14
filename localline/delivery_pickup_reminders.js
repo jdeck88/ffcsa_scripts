@@ -2,8 +2,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const utilities = require('./utilities');
+const { closedFulfillmentDates } = require('./delivery_holidays.json');
 
 const api = 'https://localline.ca/api/backoffice/v2/';
+const closedDates = new Set(closedFulfillmentDates);
 const requestOptions = { timeout: 10000 };
 const minute = 60_000;
 const day = 24 * 60 * minute;
@@ -100,7 +102,8 @@ function findNextPickup(strategy, priceListId, after, store, now) {
   if (!pickupIsPublished(strategy, priceListId)) return null;
   const availability = strategy.availability;
   const entries = (availability?.available_dates || []).filter(entry =>
-    Number.isFinite(calendarDay(entry?.available_date)) && entry.available_date > after
+    Number.isFinite(calendarDay(entry?.available_date)) &&
+    entry.available_date > after && !closedDates.has(entry.available_date)
   ).sort((a, b) => a.available_date.localeCompare(b.available_date));
   for (const entry of entries) {
     const cutoff = storefrontCutoff(entry, availability, store);
@@ -139,7 +142,8 @@ async function saveSnapshot(file, value) {
 }
 
 async function confirmedPickup(file, strategy, priceListId, after, store, now) {
-  const saved = await readSnapshot(file);
+  const cached = await readSnapshot(file);
+  const saved = cached && !closedDates.has(cached.date) ? cached : null;
   const today = Math.floor(now / day) * day;
   // Local Line's available_dates roll forward when ordering closes. Keep the last
   // confirmed result after that point so a reprint cannot silently skip a cycle.
@@ -159,9 +163,12 @@ async function confirmedPickup(file, strategy, priceListId, after, store, now) {
     }
     return saved;
   }
-  if (!saved && calendarDay(after) < today) return null;
+  if (!saved && calendarDay(after) < today) {
+    if (cached) await saveSnapshot(file, null);
+    return null;
+  }
   const next = findNextPickup(strategy, priceListId, after, store, now);
-  if (JSON.stringify(next) !== JSON.stringify(saved)) await saveSnapshot(file, next);
+  if (JSON.stringify(next) !== JSON.stringify(cached)) await saveSnapshot(file, next);
   return next;
 }
 

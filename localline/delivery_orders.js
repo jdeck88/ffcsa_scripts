@@ -8,6 +8,7 @@ const QRCode = require('qrcode');
 const utilities = require('./utilities');
 const boxContents = require('./box_contents');
 const { loadPickupReminders, pickupDayKey } = require('./delivery_pickup_reminders');
+const { notice: holidayNotice } = require('./delivery_holidays.json');
 
 function attachPdfWriteHandlers(doc, pdfFile, resolve, reject, successMessage) {
   const writeStream = fs.createWriteStream(pdfFile);
@@ -826,7 +827,7 @@ function pickupReminder(groups) {
   return `At pickup, check your ${new Intl.ListFormat('en-US').format(containers)}.`;
 }
 
-function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup) {
+function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holiday) {
   const { margin, itemSize, rowPadding, groupGap, logo } = style;
   const compact = style !== standardSlip;
   const width = letter.width - margin * 2;
@@ -931,6 +932,13 @@ function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup) {
   } else {
     line(pickup, compact ? 9 : 10.5, {}, 4);
     line(missing, detailSize, {});
+  }
+  if (holiday) {
+    y += compact ? 4 : 6;
+    line(holiday.heading, detailSize, { bold: true, color: slipColors.accent }, 1);
+    for (const text of holiday.lines) line(text, detailSize);
+  }
+  if (panel !== 'none') {
     if (nextPickup) {
       const [heading, date] = nextPickup;
       const headingWidth = doc.font('Helvetica-Bold').fontSize(detailSize).widthOfString(heading);
@@ -1023,11 +1031,16 @@ async function writeDeliveryOrderPDF(filename) {
   let pageCount = 0;
   for (const order of orders) {
     let fitted;
+    const holiday = order.pickupDate >= holidayNotice.firstFulfillmentDate &&
+      order.pickupDate <= holidayNotice.lastFulfillmentDate ? holidayNotice : null;
     for (const [style, panel] of slipLayouts) {
       const nextPickup = style === standardSlip ? pickupReminders.get(order) : null;
       const bottom = letter.height - style.margin;
-      let layout = measureOrderSlip(doc, order, newsletter, style, panel, nextPickup);
+      let layout = measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holiday);
       if (layout.bottom > bottom && nextPickup) {
+        layout = measureOrderSlip(doc, order, newsletter, style, panel, null, holiday);
+      }
+      if (layout.bottom > bottom && holiday && panel === 'none') {
         layout = measureOrderSlip(doc, order, newsletter, style, panel);
       }
       if (layout.bottom <= bottom) {

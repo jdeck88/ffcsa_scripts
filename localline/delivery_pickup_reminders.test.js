@@ -40,6 +40,7 @@ async function setup(t, strategies, overrides = {}) {
     throw new Error('Unexpected Local Line request');
   });
   return {
+    historyDirectory,
     requests,
     load: (orders, now = beforeCutoffs) => loadPickupReminders(orders, { historyDirectory, now }),
   };
@@ -58,7 +59,10 @@ test('uses the order site ID, published dates, and each site’s cutoff', async 
       ['2026-12-15', '2026-12-13T23:59:00-08:00'],
       ['2026-12-22', '2026-12-20T23:59:00-08:00'],
     ]),
-    strategy(3, 'Skipped Week Fixture', [['2026-12-26', '2026-12-24T14:00:00-08:00']]),
+    strategy(3, 'Skipped Week Fixture', [
+      ['2026-12-26', '2026-12-24T14:00:00-08:00'],
+      ['2027-01-02', '2026-12-31T14:00:00-08:00'],
+    ]),
     strategy(4, 'River Market', [['2026-12-20', null]]),
     strategy(5, 'Closed Market', [['2026-12-20', '2026-12-19T11:20:00-08:00']], { active: false }),
     strategy(6, 'Different Basket', [['2026-12-20', '2026-12-19T11:20:00-08:00']], { price_lists: [{ price_list: 20 }] }),
@@ -72,7 +76,7 @@ test('uses the order site ID, published dates, and each site’s cutoff', async 
     'Next Farm - Tuesday pickup', 'Order by Sunday, Dec 20 at 11:59 p.m. for pickup Tuesday, Dec 22.',
   ]);
   assert.deepEqual(reminders.get(orders[2]), [
-    'Next Skipped Week Fixture pickup', 'Order by Thursday, Dec 24 at 2:00 p.m. for pickup Saturday, Dec 26.',
+    'Next Skipped Week Fixture pickup', 'Order by Thursday, Dec 31 at 2:00 p.m. for pickup Saturday, Jan 2.',
   ]);
   assert.deepEqual(reminders.get(orders[3]), ['Next River Market pickup', 'Sunday, Dec 20']);
   assert.deepEqual(reminders.get(orders[7]), [
@@ -118,16 +122,16 @@ test('updates a changed pickup before cutoff and keeps the saved date on reprint
   assert.match((await load([printed])).get(printed)[1], /Dec 19\.$/);
 
   first.availability.available_dates = [
-    { available_date: '2026-12-26', cutoff_datetime: '2026-12-23T23:59:00-08:00' },
-  ];
-  const updated = await load([printed], Date.parse('2026-12-14T18:00:00Z'));
-  assert.match(updated.get(printed)[1], /Dec 26\.$/);
-
-  first.availability.available_dates = [
     { available_date: '2027-01-02', cutoff_datetime: '2026-12-30T23:59:00-08:00' },
   ];
+  const updated = await load([printed], Date.parse('2026-12-14T18:00:00Z'));
+  assert.match(updated.get(printed)[1], /Jan 2\.$/);
+
+  first.availability.available_dates = [
+    { available_date: '2027-01-09', cutoff_datetime: '2027-01-06T23:59:00-08:00' },
+  ];
   const historical = order('101', '1', { pickupDate: '2026-12-05' });
-  const reprinted = await load([printed, historical], Date.parse('2026-12-24T18:00:00Z'));
+  const reprinted = await load([printed, historical], Date.parse('2026-12-31T18:00:00Z'));
   assert.deepEqual(reprinted.get(printed), updated.get(printed));
   assert.equal(reprinted.has(historical), false);
 });
@@ -167,4 +171,36 @@ test('uses a newly extended cutoff when Local Line reopens the same pickup', asy
   site.availability.available_dates[0].cutoff_datetime = '2026-12-17T18:30:00-08:00';
   const reopened = await load([printed], Date.parse('2026-12-17T18:00:00Z'));
   assert.match(reopened.get(printed)[1], /Thursday, Dec 17 at 6:30 p.m. for pickup Saturday, Dec 19/);
+});
+
+test('skips the three holiday closures and invalidates a saved closed date', async t => {
+  const friday = order('100', '1', { pickupDate: '2026-12-18' });
+  const saturday = order('101', '2', { pickupDate: '2026-12-19' });
+  const tuesday = order('102', '3', { pickupDate: '2026-12-22' });
+  const { load, historyDirectory } = await setup(t, [
+    strategy(1, 'Farm - Friday', [
+      ['2026-12-25', '2026-12-23T23:59:00-08:00'],
+      ['2027-01-01', '2026-12-30T23:59:00-08:00'],
+    ]),
+    strategy(2, 'PSU Farmers Market', [
+      ['2026-12-26', '2026-12-23T23:59:00-08:00'],
+      ['2027-01-02', '2026-12-30T23:59:00-08:00'],
+    ]),
+    strategy(3, 'Farm - Tuesday', [
+      ['2026-12-29', '2026-12-27T23:59:00-08:00'],
+      ['2027-01-05', '2027-01-03T23:59:00-08:00'],
+    ]),
+  ]);
+  const folder = path.join(historyDirectory, friday.pickupDate);
+  await fs.mkdir(folder);
+  const saved = path.join(folder, '1-10.json');
+  await fs.writeFile(saved, JSON.stringify({
+    name: 'Farm - Friday', date: '2026-12-25', cutoff: Date.UTC(2026, 11, 23, 23, 59),
+  }));
+
+  const reminders = await load([friday, saturday, tuesday], Date.parse('2026-12-17T18:00:00Z'));
+  assert.match(reminders.get(friday)[1], /Wednesday, Dec 30 at 11:59 p.m. for pickup Friday, Jan 1/);
+  assert.match(reminders.get(saturday)[1], /Wednesday, Dec 30 at 11:59 p.m. for pickup Saturday, Jan 2/);
+  assert.match(reminders.get(tuesday)[1], /Sunday, Jan 3 at 11:59 p.m. for pickup Tuesday, Jan 5/);
+  assert.equal(JSON.parse(await fs.readFile(saved, 'utf8')).date, '2027-01-01');
 });
