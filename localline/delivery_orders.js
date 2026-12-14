@@ -647,6 +647,9 @@ const orderSlipLogo = path.join(__dirname, 'logo.png');
 const letter = { width: 612, height: 792 };
 const slipColors = { text: '#202823', accent: '#29452f', panel: '#ebf0e8', rule: '#aebbac', highlight: '#f8df6b' };
 const slipGroups = ['Frozen', 'Dairy', 'Tote'];
+const slipDate = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric', year: 'numeric',
+});
 const standardSlip = { margin: 37, itemSize: 10.5, rowPadding: 4.5, groupGap: 10, logo: 78 };
 const snugSlip = { margin: 37, itemSize: 10.5, rowPadding: 2.5, groupGap: 7, logo: 62 };
 const denseSlip = { margin: 30, itemSize: 9, rowPadding: 0.65, groupGap: 4, logo: 50 };
@@ -722,8 +725,8 @@ function fulfillmentTime(row, homeDelivery) {
   const delivery = [row['Fulfillment - Delivery Start Time'], row['Fulfillment - Delivery End Time']];
   const pickup = [row['Fulfillment - Pickup Start Time'], row['Fulfillment - Pickup End Time']];
   const [start, end] = (homeDelivery && delivery.some(value => clean(value)) ? delivery : pickup)
-    .map(value => clean(value).replace(/^0(\d:)/, '$1'));
-  if (start && end && start !== end) return `${start}–${end}`;
+    .map(value => clean(value).replace(/^0(\d:)/, '$1').replace(/\s*(am|pm)$/i, (_, period) => ` ${period.toLowerCase()}`));
+  if (start && end && start !== end) return `${start} - ${end}`;
   return start || end;
 }
 
@@ -755,10 +758,10 @@ function buildSlipOrders(rows, vendorOrder) {
     const type = clean(row['Fulfillment Type']).toLowerCase();
     const homeDelivery = type === 'delivery' || (!type && /\bhome delivery\b/i.test(site));
     if (!orders.has(key)) {
+      const pickupDate = pickupDayKey(date);
       orders.set(key, {
-        id, name, site, address, homeDelivery,
-        date: utilities.formatFulfillmentDateDisplay(date),
-        pickupDate: pickupDayKey(date),
+        id, name, site, address, homeDelivery, pickupDate,
+        date: pickupDate ? slipDate.format(new Date(pickupDate)).replace(',', '') : date,
         pickupSiteId: clean(row['Fulfillment Strategy ID'] || row['Pickup Site ID']),
         priceListId: clean(row['Price List ID']),
         time: fulfillmentTime(row, homeDelivery),
@@ -819,9 +822,13 @@ function buildSlipOrders(rows, vendorOrder) {
   });
 }
 
-function pickupReminder(groups) {
-  const present = new Set(groups.map(group => group.name));
-  const containers = [['Tote', 'tote'], ['Frozen', 'freezer'], ['Dairy', 'dairy cooler']]
+function pickupReminder(order) {
+  if (order.homeDelivery) return '';
+  if (/^farm(?:\s*-\s*|\s+)(?:tuesday|friday)$/i.test(order.site)) {
+    return 'At pickup, find all items in the walk-in cooler (follow signs).';
+  }
+  const present = new Set(order.groups.map(group => group.name));
+  const containers = [['Tote', 'tote'], ['Frozen', 'meat cooler'], ['Dairy', 'dairy cooler']]
     .filter(([group]) => present.has(group)).map(([, container]) => container);
   if (!containers.length) return '';
   return `At pickup, check your ${new Intl.ListFormat('en-US').format(containers)}.`;
@@ -858,10 +865,10 @@ function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holi
   y += compact ? 1 : 3;
   headerLine('Your Full Farm Order', compact ? 9 : 10, slipColors.accent, 2);
   headerLine(order.name || (order.id ? `Order ${order.id}` : 'Member order'), compact ? 23 : 28, slipColors.text, 2);
-  const destination = order.homeDelivery ? 'Home delivery' : order.site;
-  headerLine([destination, order.time].filter(Boolean).join('  ·  '), compact ? 10 : 12, slipColors.accent, 2);
-  headerLine([order.date, !order.homeDelivery && order.address].filter(Boolean).join('  ·  '), compact ? 9 : 10);
-  if (order.homeDelivery) headerLine(order.address, compact ? 9 : 10);
+  const destination = order.homeDelivery ? 'Home delivery' : order.site && `Drop Site: ${order.site}`;
+  headerLine(destination, compact ? 10 : 12, slipColors.accent, 2);
+  headerLine([order.time, order.date].filter(Boolean).join(' '), compact ? 9 : 10);
+  headerLine(order.address, compact ? 9 : 10);
   y = Math.max(y, margin + logo) + (compact ? groupGap : 13);
 
   const detailSize = compact ? 9 : 10;
@@ -873,7 +880,7 @@ function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holi
   };
   detail('Contact', order.phone || (order.homeDelivery ? order.email : ''));
   for (const value of order.directions) detail('Directions', value);
-  for (const value of order.instructions) detail('Order instructions', value);
+  for (const value of order.instructions) detail('Customer Notes', value);
   if (shownDetails.size) y += compact ? 1 : 3;
 
   const inset = compact ? 7 : 10;
@@ -925,7 +932,7 @@ function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holi
     y += groupGap;
   }
 
-  const pickup = order.homeDelivery ? '' : pickupReminder(order.groups);
+  const pickup = pickupReminder(order);
   const missing = `Missing something? Email ${farmEmail} for a credit.`;
   if (panel === 'none') {
     line([pickup, `Missing items? ${farmEmail}.`].filter(Boolean).join(' '), 9);

@@ -183,7 +183,7 @@ Full Farm's regular Friday and Saturday pickup cycles close Wednesday at
 
 The holiday notice in `localline/delivery_holidays.json` prints for orders
 scheduled for December 15–24, 2026. The slip uses `closedFulfillmentDates`
-to skip December 25, 26, and 29 in next-pickup reminders. Restart dates and
+to skip December 22, 25, and 26 in next-pickup reminders. Restart dates and
 deadlines come from published Local Line pickup options. Change checkout
 availability in Local Line.
 

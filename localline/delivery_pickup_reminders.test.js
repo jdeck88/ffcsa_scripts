@@ -57,7 +57,7 @@ test('uses the order site ID, published dates, and each site’s cutoff', async 
     ]),
     strategy(2, 'Farm - Tuesday', [
       ['2026-12-15', '2026-12-13T23:59:00-08:00'],
-      ['2026-12-22', '2026-12-20T23:59:00-08:00'],
+      ['2026-12-29', '2026-12-27T23:59:00-08:00'],
     ]),
     strategy(3, 'Skipped Week Fixture', [
       ['2026-12-26', '2026-12-24T14:00:00-08:00'],
@@ -70,17 +70,17 @@ test('uses the order site ID, published dates, and each site’s cutoff', async 
   ]);
   const reminders = await load(orders);
   assert.deepEqual(reminders.get(orders[0]), [
-    'Next PSU Farmers Market pickup', 'Order by Wednesday, Dec 16 at 11:59 p.m. for pickup Saturday, Dec 19.',
+    'Next pickup at Drop Site: PSU Farmers Market', 'Order by Wednesday, Dec 16 at 11:59 p.m. for pickup Saturday, Dec 19.',
   ]);
   assert.deepEqual(reminders.get(orders[1]), [
-    'Next Farm - Tuesday pickup', 'Order by Sunday, Dec 20 at 11:59 p.m. for pickup Tuesday, Dec 22.',
+    'Next pickup at Drop Site: Farm - Tuesday', 'Order by Sunday, Dec 27 at 11:59 p.m. for pickup Tuesday, Dec 29.',
   ]);
   assert.deepEqual(reminders.get(orders[2]), [
-    'Next Skipped Week Fixture pickup', 'Order by Thursday, Dec 31 at 2:00 p.m. for pickup Saturday, Jan 2.',
+    'Next pickup at Drop Site: Skipped Week Fixture', 'Order by Thursday, Dec 31 at 2:00 p.m. for pickup Saturday, Jan 2.',
   ]);
-  assert.deepEqual(reminders.get(orders[3]), ['Next River Market pickup', 'Sunday, Dec 20']);
+  assert.deepEqual(reminders.get(orders[3]), ['Next pickup at Drop Site: River Market', 'Sunday, Dec 20']);
   assert.deepEqual(reminders.get(orders[7]), [
-    'Next Farm - Friday pickup', 'Order by Wednesday, Dec 16 at 11:59 p.m. for pickup Friday, Dec 18.',
+    'Next pickup at Drop Site: Farm - Friday', 'Order by Wednesday, Dec 16 at 11:59 p.m. for pickup Friday, Dec 18.',
   ]);
   assert.equal(reminders.size, 5);
   assert.equal(requests.filter(pathname => pathname.includes('store-schedule')).length, 1);
@@ -110,7 +110,7 @@ test('matches legacy CSVs through Local Line order detail and applies earlier st
   });
   const reminders = await load([legacy, changed]);
   assert.deepEqual(reminders.get(legacy), [
-    'Next Farm Friday pickup', 'Order by Wednesday, Dec 16 at 1:30 p.m. for pickup Friday, Dec 18.',
+    'Next pickup at Drop Site: Farm Friday', 'Order by Wednesday, Dec 16 at 1:30 p.m. for pickup Friday, Dec 18.',
   ]);
   assert.equal(reminders.size, 1);
 });
@@ -176,7 +176,7 @@ test('uses a newly extended cutoff when Local Line reopens the same pickup', asy
 test('skips the three holiday closures and invalidates a saved closed date', async t => {
   const friday = order('100', '1', { pickupDate: '2026-12-18' });
   const saturday = order('101', '2', { pickupDate: '2026-12-19' });
-  const tuesday = order('102', '3', { pickupDate: '2026-12-22' });
+  const tuesday = order('102', '3', { pickupDate: '2026-12-15' });
   const { load, historyDirectory } = await setup(t, [
     strategy(1, 'Farm - Friday', [
       ['2026-12-25', '2026-12-23T23:59:00-08:00'],
@@ -187,8 +187,8 @@ test('skips the three holiday closures and invalidates a saved closed date', asy
       ['2027-01-02', '2026-12-30T23:59:00-08:00'],
     ]),
     strategy(3, 'Farm - Tuesday', [
+      ['2026-12-22', '2026-12-20T23:59:00-08:00'],
       ['2026-12-29', '2026-12-27T23:59:00-08:00'],
-      ['2027-01-05', '2027-01-03T23:59:00-08:00'],
     ]),
   ]);
   const folder = path.join(historyDirectory, friday.pickupDate);
@@ -198,9 +198,9 @@ test('skips the three holiday closures and invalidates a saved closed date', asy
     name: 'Farm - Friday', date: '2026-12-25', cutoff: Date.UTC(2026, 11, 23, 23, 59),
   }));
 
-  const reminders = await load([friday, saturday, tuesday], Date.parse('2026-12-17T18:00:00Z'));
+  const reminders = await load([friday, saturday, tuesday], Date.parse('2026-12-15T18:00:00Z'));
   assert.match(reminders.get(friday)[1], /Wednesday, Dec 30 at 11:59 p.m. for pickup Friday, Jan 1/);
   assert.match(reminders.get(saturday)[1], /Wednesday, Dec 30 at 11:59 p.m. for pickup Saturday, Jan 2/);
-  assert.match(reminders.get(tuesday)[1], /Sunday, Jan 3 at 11:59 p.m. for pickup Tuesday, Jan 5/);
+  assert.match(reminders.get(tuesday)[1], /Sunday, Dec 27 at 11:59 p.m. for pickup Tuesday, Dec 29/);
   assert.equal(JSON.parse(await fs.readFile(saved, 'utf8')).date, '2027-01-01');
 });

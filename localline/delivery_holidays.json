@@ -1,12 +1,12 @@
 {
-  "closedFulfillmentDates": ["2026-12-25", "2026-12-26", "2026-12-29"],
+  "closedFulfillmentDates": ["2026-12-22", "2026-12-25", "2026-12-26"],
   "notice": {
     "firstFulfillmentDate": "2026-12-15",
     "lastFulfillmentDate": "2026-12-24",
     "heading": "Holiday pickup and delivery schedule",
     "lines": [
-      "No pickups or deliveries on Dec 25, 26, or 29.",
-      "Friday and Saturday service resumes Jan 1–2. Tuesday service resumes Jan 5."
+      "No deliveries on Dec 22, 25, or 26.",
+      "Tuesday pickups resume Dec 29. Friday pickups resume Jan 1 and Saturday pickups resume Jan 2."
     ]
   }
 }

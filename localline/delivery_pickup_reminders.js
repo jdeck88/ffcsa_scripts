@@ -243,7 +243,7 @@ async function loadPickupReminders(orders, {
           if (pickup) {
             const date = displayDate.format(calendarDay(pickup.date));
             reminders.set(order, [
-              `Next ${pickup.name} pickup`,
+              `Next pickup at Drop Site: ${pickup.name}`,
               pickup.cutoff === null ? date : `Order by ${formatCutoff(pickup.cutoff)} for pickup ${date}.`,
             ]);
           }
