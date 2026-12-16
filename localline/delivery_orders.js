@@ -647,6 +647,7 @@ const orderSlipLogo = path.join(__dirname, 'logo.png');
 const letter = { width: 612, height: 792 };
 const slipColors = { text: '#202823', accent: '#29452f', panel: '#ebf0e8', rule: '#aebbac', highlight: '#f8df6b' };
 const slipGroups = ['Frozen', 'Dairy', 'Tote'];
+const slipOrderSort = new Intl.Collator('en-US', { sensitivity: 'accent' });
 const slipDate = new Intl.DateTimeFormat('en-US', {
   timeZone: 'UTC', weekday: 'long', month: 'short', day: 'numeric', year: 'numeric',
 });
@@ -740,16 +741,12 @@ function fulfillmentAddress(row) {
 function buildSlipOrders(rows, vendorOrder) {
   const orders = new Map();
   const vendorRanks = new Map(vendorOrder.map(({ vendor }, index) => [vendor, index]));
-  rows.sort((a, b) =>
-    clean(a['Last Name']).localeCompare(clean(b['Last Name'])) ||
-    clean(a['First Name']).localeCompare(clean(b['First Name'])) ||
-    clean(a.Email).localeCompare(clean(b.Email))
-  );
 
   for (const row of rows) {
     const id = clean(row.Order || row['\ufeffOrder']);
-    const name = [row['First Name'], row['Last Name']].map(clean).filter(Boolean).join(' ') ||
-      clean(row.Customer);
+    const firstName = clean(row['First Name']);
+    const lastName = clean(row['Last Name']);
+    const name = [firstName, lastName].filter(Boolean).join(' ') || clean(row.Customer);
     const site = clean(row['Fulfillment Name']);
     const address = fulfillmentAddress(row);
     const date = clean(row['Fulfillment Date']);
@@ -760,7 +757,8 @@ function buildSlipOrders(rows, vendorOrder) {
     if (!orders.has(key)) {
       const pickupDate = pickupDayKey(date);
       orders.set(key, {
-        id, name, site, address, homeDelivery, pickupDate,
+        id, name, firstName, lastName, site, address, homeDelivery, pickupDate,
+        fulfillmentLabel: site || (homeDelivery ? 'Home delivery' : ''),
         date: pickupDate ? slipDate.format(new Date(pickupDate)).replace(',', '') : date,
         pickupSiteId: clean(row['Fulfillment Strategy ID'] || row['Pickup Site ID']),
         priceListId: clean(row['Price List ID']),
@@ -810,7 +808,15 @@ function buildSlipOrders(rows, vendorOrder) {
     });
   }
 
-  return [...orders.values()].filter(order => order.items.length).map(order => {
+  const { compare } = slipOrderSort;
+  const packingOrders = [...orders.values()].filter(order => order.items.length);
+  packingOrders.sort((a, b) =>
+    compare(a.fulfillmentLabel, b.fulfillmentLabel) ||
+    compare(a.lastName || a.name, b.lastName || b.name) ||
+    compare(a.firstName, b.firstName) ||
+    compare(a.email, b.email)
+  );
+  for (const order of packingOrders) {
     // Preserve the packing order by vendor rank, then the original product and package sort key.
     order.items.sort((a, b) =>
       (vendorRanks.get(a.vendor) ?? vendorOrder.length) - (vendorRanks.get(b.vendor) ?? vendorOrder.length) ||
@@ -818,8 +824,8 @@ function buildSlipOrders(rows, vendorOrder) {
     );
     order.groups = slipGroups.map(group => ({ name: group, items: order.items.filter(item => item.group === group) }))
       .filter(group => group.items.length);
-    return order;
-  });
+  }
+  return packingOrders;
 }
 
 function pickupReminder(order) {
@@ -862,11 +868,31 @@ function measureOrderSlip(doc, order, newsletter, style, panel, nextPickup, holi
     if (text) y += textAt(text, headerX, y, headerWidth, size, { color }) + gap;
   };
   drawings.push(() => doc.image(orderSlipLogo, margin, margin, { width: logo, height: logo }));
+  let nameWidth = headerWidth;
+  let boxBottom = margin;
+  if (order.fulfillmentLabel) {
+    const labelSize = compact ? 12 : 14;
+    const paddingX = 10;
+    const paddingY = 6;
+    doc.font('Helvetica-Bold').fontSize(labelSize);
+    const labelWidth = doc.widthOfString(order.fulfillmentLabel);
+    const boxWidth = Math.min(Math.max(82, Math.ceil(labelWidth) + paddingX * 2 + 4), width * 0.42);
+    const boxX = margin + width - boxWidth;
+    const boxTop = margin + (compact ? 1 : 3);
+    const boxDrawingIndex = drawings.length;
+    const labelHeight = textAt(order.fulfillmentLabel, boxX + paddingX, boxTop + paddingY,
+      boxWidth - paddingX * 2, labelSize, { bold: true, color: slipColors.accent, align: 'center' });
+    const boxHeight = labelHeight + paddingY * 2;
+    drawings.splice(boxDrawingIndex, 0, () => doc.roundedRect(boxX, boxTop, boxWidth, boxHeight, 4)
+      .lineWidth(0.8).fillAndStroke(slipColors.panel, slipColors.accent));
+    nameWidth = boxX - headerX - 12;
+    boxBottom = boxTop + boxHeight;
+  }
   y += compact ? 1 : 3;
   headerLine('Your Full Farm Order', compact ? 9 : 10, slipColors.accent, 2);
-  headerLine(order.name || (order.id ? `Order ${order.id}` : 'Member order'), compact ? 23 : 28, slipColors.text, 2);
-  const destination = order.homeDelivery ? 'Home delivery' : order.site && `Drop Site: ${order.site}`;
-  headerLine(destination, compact ? 10 : 12, slipColors.accent, 2);
+  const name = order.name || (order.id ? `Order ${order.id}` : 'Member order');
+  y += textAt(name, headerX, y, nameWidth, compact ? 23 : 28) + 2;
+  y = Math.max(y, boxBottom + 2);
   headerLine([order.time, order.date].filter(Boolean).join(' '), compact ? 9 : 10);
   headerLine(order.address, compact ? 9 : 10);
   y = Math.max(y, margin + logo) + (compact ? groupGap : 13);
