@@ -148,6 +148,120 @@ Running manually
 - Most scripts are executed as `node <script>.js` from this folder.
 - For date-specific runs, edit the script’s date config near the bottom (e.g. `fullfillmentDateObject` or `utilities.getNextFullfillmentDate()`).
 
+Subscription credits and reconciliation
+--------------------------------------
+`subscriptions.js` checks `data/subscriptions.paused` before making any API calls.
+While that file exists, scheduled subscription runs exit without processing or
+emailing. The cron entries can remain scheduled. Leave the pause in place until
+the credit recovery has been reviewed and approved.
+
+Credit requests run serially. An order enters the success CSV only after a
+confirmed HTTP response. Development runs preview credits without writing success
+entries. Orders already in the success CSV are skipped, including repeat rows in
+one export. Missing/unreadable production ledgers stop processing.
+
+Before a production request, the processor durably appends a `STARTED` record to
+`data/order_data_PRODUCTION_credit_attempts.jsonl`. It then records `CONFIRMED`
+after the API response and `LEDGERED` after the success CSV is written. Timeouts,
+server errors, interrupted requests, and failed ledger writes leave an unresolved
+attempt that blocks automatic retries for that order. Definitive API rejections
+record `REJECTED` and remain eligible for a later retry. New credit notes include
+the source order number. Keep the attempt journal in server backups alongside the
+success ledger; never remove it to force a retry.
+
+`data/subscriptions.lock` prevents overlapping processor runs. An interrupted
+process may leave the lock directory behind. Check that no processor is still
+running and reconcile pending attempts before removing a stale lock.
+
+Run the read-only review from this folder:
+
+```sh
+node reconcile_subscription_credits.js --start 2026-12-01 --end 2026-12-22
+node --test subscription_credits.test.js
+```
+
+The review downloads a membership-price-list export with all order statuses,
+checks saved order details and every page of customer credit history, and compares
+them with the production success ledger and attempt journal. It writes private
+local reports under `data/subscription_review_<timestamp>/`: `review.csv`,
+`verified_missing.csv`, `summary.json`, the source export, and an evidence snapshot.
+It never posts credits, edits ledgers, or sends emails. `--orders-csv FILE` reuses
+an export for the same date window; `--output-dir DIR` sets the report directory.
+
+`VERIFIED_MISSING` means the paid eligible order has no success-ledger entry,
+unresolved credit attempt, explicit order credit, or positive credit since it
+opened (allowing five minutes of clock skew). Older manual credits have no order
+reference. Unlinked positive credits require review; a matching legacy amount
+plus a ledger entry is labeled `RECORDED_WITH_LEGACY_CREDIT_EVIDENCE`, rather than
+an exact order match. Review all other `REVIEW_*` statuses individually. Current
+balances alone cannot establish whether a credit was applied and spent.
+
+The existing credit amounts and matching contributions are preserved. The
+separate $50 membership fee is excluded. The processor still accepts `AUTHORIZED`
+payments; reconciliation lists these separately for review instead of calling
+them missing paid credits. The normal processor only selects open orders, so any
+closed orders in the missing-credit report need a separately reviewed recovery.
+Before resuming, review the full normal 21-day lookback for older orders paid
+late. Applying a manual recovery also requires recording its source order in the
+success ledger, after confirmation, to avoid a later duplicate.
+
+To recover an approved missing-credit list through the same credit handler:
+
+```sh
+# Read-only preflight of the specific reviewed list.
+node recover_subscription_credits.js --review-dir data/subscription_review_2026-12-01_to_22
+
+# Apply that list after it has been approved.
+node recover_subscription_credits.js --review-dir data/subscription_review_2026-12-01_to_22 --apply
+```
+
+Recovery requires the pause marker and uses the same processing lock. It checks
+the original review's count and total, backs up the success/failure ledgers and
+any attempt journal, and restricts processing to the approved order IDs. Every
+order must still be paid, with the same customer and credit amount. Unpaid and
+authorized-only orders are never credited by recovery. The API history and local
+ledgers are checked again immediately before each credit. A successful POST must
+also have exactly one matching order-tagged transaction in the live history
+before the success ledger is appended. Confirmed transaction IDs are recorded in
+the attempt journal, `output.log`, and recovery `results.csv`/`results.jsonl`.
+
+Each recovery writes its own summary, preflight, approved-list copy, ledger
+backups, and result files under `data/subscription_recovery_<timestamp>/` (or
+`--output-dir DIR`). An uncertain result stops the batch and remains blocked for
+reconciliation. A later run uses a new output directory and skips verified
+credits already in the success ledger. Historical failure-ledger entries remain
+as history; their subsequent successes appear in the success ledger and recovery
+logs. Recovery leaves scheduled processing paused. Rerun the read-only
+reconciliation afterward to verify the batch before resuming the normal job.
+
+Subscription failure alerts
+---------------------------
+Scheduled subscription runs use `run.sh`, which emails **jdeck88@gmail.com** if
+Node cannot start, the processor exits unsuccessfully, the run exceeds 30 minutes,
+or the subsequent Git sync fails. Processing failures exit before Git operations.
+Intentional pauses exit quietly without running the processor or Git. The wrapper
+handles the alert so the processor does not send a duplicate error email.
+
+`subscription_failure_alert.py` uses Python's standard library and the existing
+`MAIL_USER`/`MAIL_ACCESS` SMTP credentials in `localline/.env`, so a missing Node
+dependency cannot disable the alert sender. Alerts are persisted before delivery,
+tried three times, and left in `data/subscription_failure_alerts/` if sending fails.
+The next scheduled subscription run retries that outbox, including while credit
+processing is paused. Accepted messages are recorded with message IDs in
+`data/subscription_failure_alerts.jsonl`. SMTP credentials and raw run logs are
+never included in alert messages.
+
+```sh
+# Clearly labeled live test email; does not run subscription processing.
+/usr/bin/python3 subscription_failure_alert.py --test
+
+# Tests with mocked SMTP and isolated cron-wrapper fixtures.
+/usr/bin/python3 -m unittest discover -s . -p subscription_failure_alert_test.py
+```
+
+These alerts depend on cron and the host being available. An outage that prevents
+the scheduled wrapper itself from running requires an external uptime monitor.
+
 Environment
 These scripts rely on a `.env` file (not committed). Typical fields:
 ```

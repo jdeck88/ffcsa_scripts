@@ -6,6 +6,7 @@
     "fast-csv": "^4.3.6",
     "fs": "^0.0.1-security",
     "lodash": "^4.17.21",
+    "luxon": "^3.7.2",
     "nodemailer": "^6.9.7",
     "path": "^0.12.7",
     "pdfkit-table": "^0.1.99",

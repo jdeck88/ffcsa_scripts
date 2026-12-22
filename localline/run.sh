@@ -19,28 +19,73 @@ fi
 # Assign the argument to a variable
 node_script="$1"
 
+notify_subscription_failure() {
+  /usr/bin/python3 subscription_failure_alert.py --exit-code "$1" --stage "$2" >> data/output.log 2>&1
+  if [ "$?" -ne 0 ]; then
+    echo "Subscription failure alert could not be delivered; check the alert outbox and data/output.log." >&2
+  fi
+}
+
+if [ "$node_script" == "subscriptions.js" ]; then
+  # Retry undelivered alerts even while financial processing is intentionally paused.
+  /usr/bin/python3 subscription_failure_alert.py --flush >> data/output.log 2>&1
+  if [ -f data/subscriptions.paused ]; then
+    echo "Subscription processing is paused for credit reconciliation." >> data/output.log
+    exit 0
+  fi
+fi
+
 # Check if the Node.js script exists
 if [ ! -f "$node_script" ]; then
     echo "Error: Node.js script not found: $node_script"
+    if [ "$node_script" == "subscriptions.js" ]; then
+      notify_subscription_failure 1 startup
+    fi
     exit 1
 fi
 
 # Execute the Node.js script
-node "$node_script" >> data/output.log 2>&1
+if [ "$node_script" == "subscriptions.js" ]; then
+  FFCSA_FAILURE_ALERT_HANDLED_BY_WRAPPER=1 timeout --signal=TERM --kill-after=30s 1800 node "$node_script" >> data/output.log 2>&1
+else
+  node "$node_script" >> data/output.log 2>&1
+fi
+script_status=$?
+if [ "$script_status" -ne 0 ] && [ "$node_script" == "subscriptions.js" ]; then
+  notify_subscription_failure "$script_status" processing
+  exit "$script_status"
+fi
 
-git pull
-# Run github push when subscriptions file is run...
-echo $1
-if [ "$1" == "subscriptions.js" ]; then
-  if [[ -n $(git status -s data/order_data_*) ]]; then
-    git add data/order_data_*
-    git commit -m "Update data files"
-    git push
+if [ "$node_script" == "subscriptions.js" ]; then
+  subscription_git_step() {
+    "$@" >> data/output.log 2>&1
+    local step_status=$?
+    if [ "$step_status" -ne 0 ]; then
+      notify_subscription_failure "$step_status" repository_sync
+      exit "$step_status"
+    fi
+  }
+  subscription_git_step git pull
+  subscription_changes=$(git status -s -- data/order_data_*)
+  status_result=$?
+  if [ "$status_result" -ne 0 ]; then
+    notify_subscription_failure "$status_result" repository_sync
+    exit "$status_result"
+  fi
+  if [[ -n "$subscription_changes" ]]; then
+    subscription_git_step git add -- data/order_data_*
+    subscription_git_step git commit -m "Update data files"
+    subscription_git_step git push
     echo "Changes pushed to GitHub."
   else
     echo "No changes in data files."
   fi
+  exit 0
 fi
+
+git pull
+# Run github push when subscriptions file is run...
+echo $1
 if [ "$1" == "pricelist_checker.js" ]; then
   if [[ -n $(git status -s data/*_analytics.csv) ]]; then
     git add data/*_analytics.csv
