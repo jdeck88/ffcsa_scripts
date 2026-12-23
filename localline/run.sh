@@ -66,14 +66,15 @@ if [ "$node_script" == "subscriptions.js" ]; then
     fi
   }
   subscription_git_step git pull
-  subscription_changes=$(git status -s -- data/order_data_*)
+  subscription_changes=$(git status -s -- 'data/order_data_*.csv')
   status_result=$?
   if [ "$status_result" -ne 0 ]; then
     notify_subscription_failure "$status_result" repository_sync
     exit "$status_result"
   fi
   if [[ -n "$subscription_changes" ]]; then
-    subscription_git_step git add -- data/order_data_*
+    # Keep private journals/exports ignored; update existing CSV ledgers only.
+    subscription_git_step git add --update -- 'data/order_data_*.csv'
     subscription_git_step git commit -m "Update data files"
     subscription_git_step git push
     echo "Changes pushed to GitHub."

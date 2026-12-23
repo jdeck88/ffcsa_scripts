@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import smtplib
 import subprocess
 import tempfile
@@ -135,6 +137,51 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.run_wrapper().returncode, 0)
         self.assertEqual(self.alerts(), [['--flush']])
         self.assertEqual((self.root / 'wrapper-flag').read_text().strip(), '1')
+
+    def test_repository_sync_ignores_private_attempt_journal(self):
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+
+        def git(*args):
+            return subprocess.run([real_git, *args], cwd=self.root, capture_output=True,
+                                  text=True, check=True).stdout
+
+        git('init', '-q')
+        git('config', 'user.name', 'Subscription wrapper test')
+        git('config', 'user.email', 'test@example.invalid')
+        git('config', 'commit.gpgsign', 'false')
+        success = self.root / 'data' / 'order_data_PRODUCTION_success.csv'
+        failure = self.root / 'data' / 'order_data_PRODUCTION_fail.csv'
+        success.write_text('100,200,member@example.test,22 Dec 2026\n')
+        failure.write_text('101,200,unpaid@example.test,22 Dec 2026\n')
+        git('add', '--', str(success), str(failure))
+        git('commit', '-qm', 'Initial tracked ledgers')
+        (self.root / '.gitignore').write_text('data/*\n')
+        git('add', '--', '.gitignore')
+        git('commit', '-qm', 'Ignore private runtime data')
+        success.write_text(success.read_text() + '102,200,paid@example.test,23 Dec 2026\n')
+        failure.write_text(failure.read_text() + '103,200,unpaid2@example.test,23 Dec 2026\n')
+        journal = self.root / 'data' / 'order_data_PRODUCTION_credit_attempts.jsonl'
+        journal.write_text('{"order":"102","state":"LEDGERED"}\n')
+        private_csv = self.root / 'data' / 'order_data_private.csv'
+        private_csv.write_text('private local data\n')
+        self.executable('node', '#!/bin/bash\nexit 0\n')
+        # Use real Git for staging/commit, with network operations stubbed out.
+        self.executable('git', '#!/bin/bash\n'
+                        'if [[ "$1" == "pull" || "$1" == "push" ]]; then exit 0; fi\n'
+                        f'exec {shlex.quote(real_git)} "$@"\n')
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 0, (self.root / 'data' / 'output.log').read_text())
+        self.assertEqual(self.alerts(), [['--flush']])
+        changed = git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').splitlines()
+        self.assertEqual(sorted(changed), ['data/order_data_PRODUCTION_fail.csv',
+                                          'data/order_data_PRODUCTION_success.csv'])
+        self.assertEqual(git('ls-files', '--', str(journal), str(private_csv)), '')
+        self.assertEqual(journal.read_text(), '{"order":"102","state":"LEDGERED"}\n')
+        head = git('rev-parse', 'HEAD')
+        self.assertEqual(self.run_wrapper().returncode, 0)
+        self.assertEqual(git('rev-parse', 'HEAD'), head)
+        self.assertEqual(self.alerts(), [['--flush'], ['--flush']])
 
 
 if __name__ == '__main__':

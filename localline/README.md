@@ -241,6 +241,9 @@ Node cannot start, the processor exits unsuccessfully, the run exceeds 30 minute
 or the subsequent Git sync fails. Processing failures exit before Git operations.
 Intentional pauses exit quietly without running the processor or Git. The wrapper
 handles the alert so the processor does not send a duplicate error email.
+Repository sync stages updates to tracked `data/order_data_*.csv` ledgers only.
+Private attempt journals and other ignored exports remain local and cannot break
+the staging step.
 
 `subscription_failure_alert.py` uses Python's standard library and the existing
 `MAIL_USER`/`MAIL_ACCESS` SMTP credentials in `localline/.env`, so a missing Node
